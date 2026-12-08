@@ -257,9 +257,9 @@ user added with `ldap-useradd` should also be added there, or the next
 
 ## Time and AI use
 
-- **Time spent:** about 14 hours over 1 to 8 December 2026: reading the task and planning (~2 h),
-  preparing the lab PC and the test runs on real VMs (~4 h), reviewing and learning the code and
-  configs (~6 h), README and demo preparation (~2 h).
+- **Time spent:** about 18 hours over 1 to 8 December 2026: reading the task and planning (~3 h),
+  preparing the lab PC and the test runs on real VMs (~5 h), reviewing and learning the code and
+  configs (~7 h), README and demo preparation (~3 h).
 - **AI use:** built with the help of an AI assistant, for example for the Swarm and HAProxy configs,
   the LDAP/SSSD setup and the backup scripts. Items marked (AI draft) below were mistakes in that help.
 
