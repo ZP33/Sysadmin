@@ -1,0 +1,41 @@
+#!/bin/bash
+# Managed by Ansible. Daily config backup of this VM, sent to {{ backup_host }}.
+# Archive: <host>-<YYYY-MM-DD>.tar.gz + .sha256
+set -euo pipefail
+host=$(hostname -s)
+day=$(date +%F)
+work=$(mktemp -d /var/tmp/backup.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/extra"
+
+# Extra state that is not a plain file in /etc
+if command -v docker >/dev/null && docker node ls >/dev/null 2>&1; then
+  docker node ls                     > "$work/extra/swarm-nodes.txt"
+  docker service ls                  > "$work/extra/swarm-services.txt"
+  docker service inspect ocpp_server > "$work/extra/ocpp_server.inspect.json" 2>/dev/null || true
+fi
+if command -v slapcat >/dev/null; then
+  slapcat -n 0 -l "$work/extra/ldap-config.ldif"
+  slapcat -n 1 -l "$work/extra/ldap-data.ldif"
+fi
+
+# What we back up: all of /etc (HAProxy, Prometheus, SSH, ufw, sssd, LDAP TLS ...),
+# app deploy files, and the extras above. Not data: metrics history and the
+# Swarm Raft store are rebuilt by Ansible (see README).
+archive="$work/$host-$day.tar.gz"
+tar -czf "$archive" \
+    /etc $( [ -d /opt/ocpp ] && echo /opt/ocpp ) -C "$work" extra 2>/dev/null || [ $? -eq 1 ]
+( cd "$work" && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256" )
+
+{% if inventory_hostname == backup_host %}
+install -d -m 0700 -o backup_rx -g backup_rx "{{ backup_dir }}/$host"
+install -m 0600 -o backup_rx -g backup_rx "$archive" "$archive.sha256" "{{ backup_dir }}/$host/"
+{% else %}
+rsync -t -e "ssh -i /root/.ssh/backup_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
+      "$archive" "$archive.sha256" backup_rx@{{ backup_host }}:/
+{% endif %}
+
+# Metric for the BackupTooOld alert
+m=/var/lib/prometheus/node-exporter/backup.prom
+echo "backup_last_success_timestamp_seconds $(date +%s)" > "$m.tmp" && mv "$m.tmp" "$m"
+echo "backup ok: $host-$day.tar.gz"

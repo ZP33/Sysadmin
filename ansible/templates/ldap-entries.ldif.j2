@@ -1,0 +1,35 @@
+dn: ou=people,{{ ldap_base }}
+objectClass: organizationalUnit
+ou: people
+
+dn: ou=groups,{{ ldap_base }}
+objectClass: organizationalUnit
+ou: groups
+
+dn: ou=services,{{ ldap_base }}
+objectClass: organizationalUnit
+ou: services
+
+dn: cn=sssd,ou=services,{{ ldap_base }}
+objectClass: organizationalRole
+objectClass: simpleSecurityObject
+cn: sssd
+description: Read-only bind account for SSSD
+userPassword: {{ sssd_hash }}
+
+{% for u in ldap_users %}
+dn: uid={{ u.uid }},ou=people,{{ ldap_base }}
+objectClass: inetOrgPerson
+objectClass: posixAccount
+objectClass: shadowAccount
+objectClass: ldapPublicKey
+uid: {{ u.uid }}
+cn: {{ u.uid | capitalize }}
+sn: {{ u.uid | capitalize }}
+uidNumber: {{ u.uidNumber }}
+gidNumber: 10000
+homeDirectory: /home/{{ u.uid }}
+loginShell: /bin/bash
+sshPublicKey: {{ lookup('file', u.ssh_key) | trim }}
+
+{% endfor %}

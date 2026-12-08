@@ -1,0 +1,43 @@
+# Managed by Ansible. Deployed with: docker stack deploy -c ocpp-stack.yml ocpp
+version: "3.8"
+
+services:
+  server:
+    image: {{ ocpp_image }}:{{ ocpp_version }}
+    command: python server.py
+    environment:
+      HEARTBEAT_INTERVAL: "{{ ocpp_heartbeat_interval }}"
+      LOG_LEVEL: WARNING
+    ports:
+      # mode: host = each replica listens on its own node's port {{ ocpp_port }}.
+      # HAProxy then health-checks and balances each replica directly,
+      # instead of going through the Swarm routing mesh (which would hide
+      # which replica is broken and add a second load balancer).
+      - target: {{ ocpp_port }}
+        published: {{ ocpp_port }}
+        protocol: tcp
+        mode: host
+    healthcheck:
+      # The image has no curl; use Python. Swarm replaces unhealthy tasks.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:{{ ocpp_port }}/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    stop_grace_period: 10s
+    deploy:
+      replicas: {{ ocpp_replicas }}
+      placement:
+        max_replicas_per_node: 1      # one replica per node; host port can only be used once
+      restart_policy:
+        condition: any
+        delay: 5s
+      update_config:
+        parallelism: 1                # one replica at a time, the other two keep serving
+        delay: 20s                    # give chargers time to reconnect before the next one
+        order: stop-first             # required: new task needs the same host port
+        monitor: 30s
+        failure_action: rollback
+      rollback_config:
+        parallelism: 1
+        order: stop-first

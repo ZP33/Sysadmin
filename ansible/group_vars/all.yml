@@ -1,0 +1,53 @@
+# ---------------------------------------------------------------- general
+lab_domain: oceanev.lab
+lb_ip: "{{ hostvars[groups['balancer'][0]].private_ip }}"
+swarm_ips: "{{ groups['swarm'] | map('extract', hostvars, 'private_ip') | list }}"
+swarm_leader: "{{ groups['swarm'][0] }}"           # node1 runs swarm init and stack deploy
+backup_host: "{{ groups['backup_server'][0] }}"     # node3
+dir_enabled: "{{ groups['directory'] | default([]) | length > 0 }}"
+
+# ---------------------------------------------------------------- app
+ocpp_version: v1              # override: ansible-playbook deploy.yml -e ocpp_version=v2
+ocpp_image: ocpp-server
+ocpp_port: 9000
+ocpp_replicas: 3
+ocpp_heartbeat_interval: 30
+client_cp_count: 20
+
+# ---------------------------------------------------------------- firewall
+# Who may reach SSH (22) from outside. "any" = everyone, or a CIDR like 203.0.113.0/24.
+ssh_allowed_from: any
+
+# ---------------------------------------------------------------- backups
+backup_time: "*-*-* 02:30:00"  # systemd OnCalendar, daily
+backup_keep: 7                 # keep the newest 7 archives per host
+backup_dir: /srv/backups       # on node3
+
+# ---------------------------------------------------------------- alerting
+# Alerts are always visible in Alertmanager (ssh -L 9093:127.0.0.1:9093 lb).
+# Fill these to also get e-mail.
+alert_email_to: ""
+smtp_smarthost: ""             # e.g. smtp.gmail.com:587
+smtp_from: ""
+smtp_user: ""
+smtp_password: ""              # put in ansible-vault, not plain text
+
+# ---------------------------------------------------------------- bonus: central login
+# OpenLDAP on "dir" + SSSD on every other VM. See README "Central login".
+# PUT THE PASSWORDS IN ansible-vault (ansible-vault encrypt_string ...). The
+# values below are lab placeholders only.
+ldap_base: dc=oceanev,dc=lab
+ldap_org: Ocean EV Lab
+ldap_admin_password: "ChangeMe-LdapAdmin"
+ldap_sssd_password: "ChangeMe-SssdBind"
+ldap_admin_group: admins        # SSH + sudo
+ldap_ssh_group: sshusers        # SSH only
+ldap_groups:
+  - { name: admins,   gid: 10001 }
+  - { name: sshusers, gid: 10002 }
+  - { name: staff,    gid: 10000 }   # primary group for everyone, gives no access
+# ssh_key: path on the Ansible machine to the user's PUBLIC key
+ldap_users:
+  - { uid: alice, uidNumber: 10001, groups: [admins],   password: "ChangeMe-alice", ssh_key: keys/alice.pub }
+  - { uid: bob,   uidNumber: 10002, groups: [sshusers], password: "ChangeMe-bob",   ssh_key: keys/bob.pub }
+  - { uid: carol, uidNumber: 10003, groups: [],         password: "ChangeMe-carol", ssh_key: keys/carol.pub }

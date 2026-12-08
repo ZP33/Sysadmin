@@ -1,0 +1,75 @@
+# Test 7: rebuild the directory on a FRESH VM from node3's backup.
+# The new VM must get the same name (dir) and IP as the old one, so clients
+# need no change. Steps:
+#   1. create the fresh Ubuntu 24.04 VM, same IP, your SSH key for "ubuntu"
+#   2. ansible-playbook base.yml -l dir                      (firewall, SSH hardening)
+#   3. ansible-playbook directory-restore.yml                (this file)
+#   4. ansible-playbook backup.yml                           (new backup key for dir)
+# Do NOT run backup.yml before step 3: it would take a backup of the empty
+# VM and replace today's good archive (one archive per host per day).
+# It restores TLS keys + slapd config + data, so the CA the clients trust stays valid.
+
+- name: Get the newest dir backup from node3
+  hosts: backup_server
+  tasks:
+    - name: Extract LDAP files
+      ansible.builtin.shell: |
+        set -e
+        cd {{ backup_dir }}/dir
+        f=$(ls -1 *.tar.gz | sort | tail -n 1)
+        sha256sum -c --quiet "$f.sha256"
+        rm -rf /var/tmp/dirrestore && mkdir -p /var/tmp/dirrestore
+        tar -xzf "$f" -C /var/tmp/dirrestore extra/ldap-config.ldif extra/ldap-data.ldif etc/ldap/tls etc/ldap/lab.env etc/ldap/ldap.conf etc/default/slapd
+        tar -czf /var/tmp/dirrestore.tar.gz -C /var/tmp/dirrestore .
+        echo "$f"
+      register: src
+      changed_when: false
+    - name: Fetch
+      ansible.builtin.fetch:
+        src: /var/tmp/dirrestore.tar.gz
+        dest: /tmp/dirrestore.tar.gz
+        flat: true
+
+- name: Rebuild slapd on dir
+  hosts: directory
+  tasks:
+    - name: Install OpenLDAP
+      ansible.builtin.apt:
+        name: [slapd, ldap-utils]
+        update_cache: true
+    - name: Restore folder
+      ansible.builtin.file:
+        path: /var/tmp/dirrestore
+        state: directory
+        mode: "0700"
+    - name: Unpack backup to /var/tmp/dirrestore
+      ansible.builtin.unarchive:
+        src: /tmp/dirrestore.tar.gz
+        dest: /var/tmp/dirrestore
+    - name: Replace config and data with the backup
+      ansible.builtin.shell: |
+        set -e
+        systemctl stop slapd
+        cp -a /var/tmp/dirrestore/etc/ldap/tls /etc/ldap/
+        cp -a /var/tmp/dirrestore/etc/ldap/lab.env /var/tmp/dirrestore/etc/ldap/ldap.conf /etc/ldap/
+        cp -a /var/tmp/dirrestore/etc/default/slapd /etc/default/slapd
+        chown -R root:openldap /etc/ldap/tls
+        rm -rf /etc/ldap/slapd.d/* /var/lib/ldap/*
+        slapadd -n 0 -F /etc/ldap/slapd.d -l /var/tmp/dirrestore/extra/ldap-config.ldif
+        slapadd -n 1 -F /etc/ldap/slapd.d -l /var/tmp/dirrestore/extra/ldap-data.ldif
+        chown -R openldap:openldap /etc/ldap/slapd.d /var/lib/ldap
+        systemctl start slapd
+    - name: Users are back
+      ansible.builtin.shell: |
+        . /etc/ldap/lab.env
+        ldapsearch -LLL -x -D "$LDAP_ADMIN_DN" -w "$LDAP_ADMIN_PW" -b "ou=people,$LDAP_BASE" uid | grep '^uid:'
+      register: users
+      changed_when: false
+    - ansible.builtin.debug:
+        msg: "Restored from {{ hostvars[backup_host].src.stdout }}: {{ users.stdout_lines }}"
+    - name: Helper scripts
+      ansible.builtin.copy:
+        src: "files/{{ item }}.sh"
+        dest: "/usr/local/sbin/{{ item }}"
+        mode: "0750"
+      loop: [ldap-useradd, ldap-passwd]

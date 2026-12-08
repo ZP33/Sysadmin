@@ -1,0 +1,24 @@
+# Managed by Ansible
+{% if alert_email_to %}
+global:
+  smtp_smarthost: "{{ smtp_smarthost }}"
+  smtp_from: "{{ smtp_from }}"
+  smtp_auth_username: "{{ smtp_user }}"
+  smtp_auth_password: "{{ smtp_password }}"
+  smtp_require_tls: true
+{% endif %}
+
+route:
+  receiver: default
+  group_by: [alertname, host, swarm_node]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 4h
+
+receivers:
+  - name: default
+{% if alert_email_to %}
+    email_configs:
+      - to: "{{ alert_email_to }}"
+        send_resolved: true
+{% endif %}

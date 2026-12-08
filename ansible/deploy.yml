@@ -1,0 +1,48 @@
+# Deploy or update the OCPP stack. Rolling update, one replica at a time.
+#   ansible-playbook deploy.yml                     # v1 (default)
+#   ansible-playbook deploy.yml -e ocpp_version=v2  # update to v2
+#   ansible-playbook deploy.yml -e ocpp_version=v1  # roll back
+
+- name: Deploy OCPP stack
+  hosts: swarm[0]
+  tasks:
+    - name: Image exists on all nodes
+      ansible.builtin.command: docker image inspect {{ ocpp_image }}:{{ ocpp_version }}
+      delegate_to: "{{ item }}"
+      loop: "{{ groups['swarm'] }}"
+      changed_when: false
+
+    - name: Stack file
+      ansible.builtin.template:
+        src: templates/ocpp-stack.yml.j2
+        dest: /opt/ocpp/ocpp-stack.yml
+        mode: "0644"
+
+    # --resolve-image never: images are local on each node, no registry.
+    - name: docker stack deploy
+      ansible.builtin.command: >
+        docker stack deploy --resolve-image never
+        -c /opt/ocpp/ocpp-stack.yml ocpp
+      register: deploy
+      changed_when: true
+
+    - name: Wait until all replicas run the requested version
+      ansible.builtin.shell: >
+        docker service ps ocpp_server
+        --filter desired-state=running
+        --format '{{ "{{" }}.Image{{ "}}" }} {{ "{{" }}.CurrentState{{ "}}" }}'
+      register: tasks
+      until: >
+        tasks.stdout_lines | select('search', ocpp_image ~ ':' ~ ocpp_version ~ ' Running') | list | length
+        == ocpp_replicas
+      retries: 40
+      delay: 5
+      changed_when: false
+
+    - name: Show service state
+      ansible.builtin.command: docker service ps ocpp_server
+      register: ps
+      changed_when: false
+
+    - ansible.builtin.debug:
+        var: ps.stdout_lines

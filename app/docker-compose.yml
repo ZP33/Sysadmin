@@ -1,0 +1,23 @@
+services:
+  server:
+    build: .
+    container_name: ocpp-server
+    command: python server.py
+    ports:
+      - "9000:9000"          # status page: http://localhost:9000/
+    environment:
+      HEARTBEAT_INTERVAL: "30"
+      LOG_LEVEL: WARNING
+    restart: unless-stopped
+
+  client:
+    build: .
+    container_name: ocpp-client
+    command: python client.py
+    environment:
+      CSMS_URL: ws://server:9000/OCPP1_6
+      CP_COUNT: "10"
+      LOG_LEVEL: WARNING     # INFO logs every OCPP message
+    depends_on:
+      - server
+    restart: unless-stopped

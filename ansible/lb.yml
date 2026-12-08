@@ -1,0 +1,111 @@
+# lb: HAProxy (the only public entry) + monitoring (Prometheus, Alertmanager, blackbox).
+# Monitoring UIs listen on 127.0.0.1 only. Open them with an SSH tunnel:
+#   ssh -L 9090:127.0.0.1:9090 -L 9093:127.0.0.1:9093 -L 8404:127.0.0.1:8404 ubuntu@<lb>
+
+- name: Load balancer and monitoring
+  hosts: balancer
+  tasks:
+    - name: Install HAProxy and Prometheus stack
+      ansible.builtin.apt:
+        name:
+          - haproxy
+          - prometheus
+          - prometheus-alertmanager
+          - prometheus-blackbox-exporter
+        update_cache: true
+        cache_valid_time: 3600
+
+    # ------------------------------------------------------------ HAProxy
+    - name: HAProxy config
+      ansible.builtin.template:
+        src: templates/haproxy.cfg.j2
+        dest: /etc/haproxy/haproxy.cfg
+        mode: "0644"
+        validate: haproxy -c -f %s
+      notify: Reload haproxy
+
+    - name: HAProxy running
+      ansible.builtin.service:
+        name: haproxy
+        state: started
+        enabled: true
+
+    - name: ocpp-status helper (chargers online per replica)
+      ansible.builtin.copy:
+        src: files/ocpp-status.sh
+        dest: /usr/local/bin/ocpp-status
+        mode: "0755"
+
+    # ------------------------------------------------------------ Prometheus
+    - name: Listen addresses (localhost only; Alertmanager cluster port off)
+      ansible.builtin.copy:
+        dest: "/etc/default/{{ item.name }}"
+        mode: "0644"
+        content: |
+          # Managed by Ansible
+          ARGS="{{ item.args }}"
+      loop:
+        - name: prometheus
+          args: "--web.listen-address=127.0.0.1:9090 --storage.tsdb.retention.time=15d"
+        - name: prometheus-alertmanager
+          args: "--web.listen-address=127.0.0.1:9093 --cluster.listen-address="
+        - name: prometheus-blackbox-exporter
+          args: "--web.listen-address=127.0.0.1:9115 --config.file=/etc/prometheus/blackbox.yml"
+      notify: [Restart prometheus, Restart alertmanager, Restart blackbox]
+
+    - name: Prometheus config
+      ansible.builtin.template:
+        src: templates/prometheus.yml.j2
+        dest: /etc/prometheus/prometheus.yml
+        mode: "0644"
+        validate: promtool check config %s
+      notify: Reload prometheus
+
+    - name: Rules directory
+      ansible.builtin.file:
+        path: /etc/prometheus/rules
+        state: directory
+        mode: "0755"
+
+    - name: Alert rules
+      ansible.builtin.copy:
+        src: files/alerts.yml
+        dest: /etc/prometheus/rules/alerts.yml
+        mode: "0644"
+        validate: promtool check rules %s
+      notify: Reload prometheus
+
+    - name: Alertmanager config
+      ansible.builtin.template:
+        src: templates/alertmanager.yml.j2
+        dest: /etc/prometheus/alertmanager.yml
+        mode: "0640"
+        group: prometheus
+        validate: amtool check-config %s
+      notify: Restart alertmanager
+
+    - name: Blackbox config
+      ansible.builtin.copy:
+        src: files/blackbox.yml
+        dest: /etc/prometheus/blackbox.yml
+        mode: "0644"
+      notify: Restart blackbox
+
+    - name: Services running
+      ansible.builtin.service:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop: [prometheus, prometheus-alertmanager, prometheus-blackbox-exporter]
+
+  handlers:
+    - name: Reload haproxy
+      ansible.builtin.service: { name: haproxy, state: reloaded }
+    - name: Restart prometheus
+      ansible.builtin.service: { name: prometheus, state: restarted }
+    - name: Reload prometheus
+      ansible.builtin.service: { name: prometheus, state: reloaded }
+    - name: Restart alertmanager
+      ansible.builtin.service: { name: prometheus-alertmanager, state: restarted }
+    - name: Restart blackbox
+      ansible.builtin.service: { name: prometheus-blackbox-exporter, state: restarted }

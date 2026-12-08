@@ -1,0 +1,50 @@
+# Restore files from a backup on node3 to a VM.
+#   ansible-playbook restore.yml -e target=lb -e path=etc/haproxy
+#   ansible-playbook restore.yml -e target=lb -e path=etc/haproxy -e day=2026-12-05
+# "path" is relative to the archive root (etc/..., opt/ocpp, extra/...).
+# Without -e day it uses the newest archive.
+
+- name: Restore from backup
+  hosts: backup_server
+  vars:
+    day: latest
+  tasks:
+    - name: Pick archive
+      ansible.builtin.shell: |
+        set -e
+        cd {{ backup_dir }}/{{ target }}
+        {% if day == 'latest' %}
+        f=$(ls -1 *.tar.gz | sort | tail -n 1)
+        {% else %}
+        f={{ target }}-{{ day }}.tar.gz
+        {% endif %}
+        sha256sum -c --quiet "$f.sha256"
+        echo "$PWD/$f"
+      register: archive
+      changed_when: false
+
+    - name: Extract the requested path
+      ansible.builtin.shell: |
+        set -e
+        rm -rf /var/tmp/restore && mkdir -p /var/tmp/restore
+        tar -xzf {{ archive.stdout }} -C /var/tmp/restore {{ path }}
+        tar -czf /var/tmp/restore.tar.gz -C /var/tmp/restore .
+      changed_when: false
+
+    - name: Fetch to the Ansible machine
+      ansible.builtin.fetch:
+        src: /var/tmp/restore.tar.gz
+        dest: /tmp/restore-{{ target }}.tar.gz
+        flat: true
+
+- name: Put files back on the target
+  hosts: "{{ target }}"
+  tasks:
+    - name: Unpack into /
+      ansible.builtin.unarchive:
+        src: /tmp/restore-{{ target }}.tar.gz
+        dest: /
+      register: restored
+
+    - ansible.builtin.debug:
+        msg: "Restored {{ path }} on {{ target }} from {{ hostvars[backup_host].archive.stdout | basename }}"

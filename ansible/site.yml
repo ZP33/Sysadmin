@@ -1,0 +1,11 @@
+# Full setup on fresh Ubuntu 24.04 VMs:
+#   ansible-playbook site.yml
+# Safe to run again; every step checks state first.
+
+- import_playbook: base.yml          # all VMs: packages, /etc/hosts, SSH hardening, firewall, node_exporter
+- import_playbook: swarm.yml         # node1-3: Docker, Swarm with 3 managers, app images v1 + v2
+- import_playbook: deploy.yml        # node1: deploy the stack (3 replicas)
+- import_playbook: lb.yml            # lb: HAProxy + Prometheus + Alertmanager + blackbox
+- import_playbook: directory.yml     # bonus, before backup.yml so the first dir backup has the LDAP data
+- import_playbook: backup.yml        # all VMs: daily config backup to node3, 7 kept, verify job
+- import_playbook: client.yml        # client host: 20 simulated chargers through lb

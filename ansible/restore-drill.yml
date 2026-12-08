@@ -1,0 +1,57 @@
+# End-to-end restore test:
+#  1. delete /etc/haproxy/haproxy.cfg on lb  (simulated mistake)
+#  2. restore it from node3's newest backup
+#  3. check the config, reload HAProxy, check /health through lb
+#   ansible-playbook restore-drill.yml
+# HAProxy keeps serving during the drill: it runs on the config it loaded at start.
+
+- name: Break the HAProxy config on lb
+  hosts: balancer
+  tasks:
+    - name: Remove haproxy.cfg
+      ansible.builtin.file:
+        path: /etc/haproxy/haproxy.cfg
+        state: absent
+
+- name: Get the newest lb backup from node3
+  hosts: backup_server
+  tasks:
+    - name: Check checksum and extract etc/haproxy
+      ansible.builtin.shell: |
+        set -e
+        cd {{ backup_dir }}/lb
+        f=$(ls -1 *.tar.gz | sort | tail -n 1)
+        sha256sum -c --quiet "$f.sha256"
+        rm -rf /var/tmp/drill && mkdir -p /var/tmp/drill
+        tar -xzf "$f" -C /var/tmp/drill etc/haproxy/haproxy.cfg
+        echo "$f"
+      register: drill
+      changed_when: false
+    - name: Fetch to the Ansible machine
+      ansible.builtin.fetch:
+        src: /var/tmp/drill/etc/haproxy/haproxy.cfg
+        dest: /tmp/drill-haproxy.cfg
+        flat: true
+
+- name: Restore and verify on lb
+  hosts: balancer
+  tasks:
+    - name: Put the file back
+      ansible.builtin.copy:
+        src: /tmp/drill-haproxy.cfg
+        dest: /etc/haproxy/haproxy.cfg
+        mode: "0644"
+        validate: haproxy -c -f %s
+    - name: Reload HAProxy
+      ansible.builtin.service: { name: haproxy, state: reloaded }
+    - name: Service answers through lb
+      ansible.builtin.uri:
+        url: http://127.0.0.1/health
+      register: health
+      until: health.status == 200
+      retries: 10
+      delay: 2
+    - ansible.builtin.debug:
+        msg: >-
+          Restore drill passed: haproxy.cfg restored from
+          {{ hostvars[backup_host].drill.stdout }}, /health = {{ health.status }}

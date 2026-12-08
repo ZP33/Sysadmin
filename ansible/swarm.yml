@@ -1,0 +1,161 @@
+# Docker, Swarm (3 managers), app images, Docker firewall rules, Swarm metrics.
+
+- name: Docker on Swarm nodes
+  hosts: swarm
+  tasks:
+    - name: Install Docker (Ubuntu package)
+      ansible.builtin.apt:
+        name: [docker.io, docker-buildx]
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Docker running
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    # Docker publishes ports with its own iptables rules, which run BEFORE ufw.
+    # Without this, port 9000 would be open to the whole world despite ufw.
+    # DOCKER-USER is the chain Docker reserves for admin rules.
+    - name: Docker firewall - script
+      ansible.builtin.template:
+        src: templates/docker-user-firewall.sh.j2
+        dest: /usr/local/sbin/docker-user-firewall.sh
+        mode: "0755"
+      notify: Apply docker firewall
+
+    - name: Docker firewall - systemd unit (re-applies after reboot / docker restart)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/docker-user-firewall.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Restrict Docker published ports (DOCKER-USER chain)
+          After=docker.service
+          PartOf=docker.service
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/local/sbin/docker-user-firewall.sh
+
+          [Install]
+          WantedBy=docker.service
+      notify: Apply docker firewall
+
+    - name: Docker firewall - enabled
+      ansible.builtin.systemd:
+        name: docker-user-firewall
+        enabled: true
+        daemon_reload: true
+
+  handlers:
+    - name: Apply docker firewall
+      ansible.builtin.systemd:
+        name: docker-user-firewall
+        state: restarted
+        daemon_reload: true
+
+- name: Swarm - init once, then join the rest as managers
+  hosts: swarm
+  tasks:
+    - name: Swarm state of every node
+      ansible.builtin.command: docker info --format '{{ "{{" }}.Swarm.LocalNodeState{{ "}}" }}'
+      register: swarm_state
+      changed_when: false
+
+    # If any node is already in the Swarm, it is the one others join through.
+    # Only when NO node is in a Swarm do we run "swarm init" (on the first node).
+    # This way replacing node1 with a fresh VM never creates a second cluster.
+    - name: Pick the node to init / join through
+      ansible.builtin.set_fact:
+        swarm_boss: >-
+          {{ ((ansible_play_hosts | map('extract', hostvars)
+               | selectattr('swarm_state.stdout', 'equalto', 'active')
+               | map(attribute='inventory_hostname') | list)
+              + [groups['swarm'][0]]) | first }}
+      run_once: true
+
+    - name: docker swarm init (only if no Swarm exists yet)
+      ansible.builtin.command: docker swarm init --advertise-addr {{ hostvars[swarm_boss].private_ip }}
+      delegate_to: "{{ swarm_boss }}"
+      run_once: true
+      when: hostvars[swarm_boss].swarm_state.stdout != 'active'
+
+    - name: Manager join token
+      ansible.builtin.command: docker swarm join-token -q manager
+      delegate_to: "{{ swarm_boss }}"
+      run_once: true
+      register: manager_token
+      changed_when: false
+
+    - name: docker swarm join (as manager), one node at a time
+      ansible.builtin.command: >
+        docker swarm join
+        --token {{ manager_token.stdout }}
+        --advertise-addr {{ private_ip }}
+        {{ hostvars[swarm_boss].private_ip }}:2377
+      when:
+        - inventory_hostname != swarm_boss
+        - swarm_state.stdout != 'active'
+      throttle: 1                # joining one by one keeps the Raft quorum stable
+
+- name: App images and Swarm metrics on every node
+  hosts: swarm
+  tasks:
+    # No registry: every node builds the same image locally. Simple for 3 nodes;
+    # for production use a registry (see README).
+    - name: Copy app source
+      ansible.builtin.copy:
+        src: ../app/
+        dest: /opt/ocpp/build/
+        mode: preserve
+
+    - name: Build images v1 and v2
+      ansible.builtin.command: >
+        docker build -q
+        --label org.opencontainers.image.version={{ item }}
+        -t {{ ocpp_image }}:{{ item }} /opt/ocpp/build
+      loop: [v1, v2]
+      register: build
+      changed_when: false        # docker caches layers, rebuild is cheap
+
+    # Writes swarm_node_ready{swarm_node="node2"} 1 etc. for node_exporter.
+    # Every manager writes it, so the metric survives one node being down.
+    - name: Swarm metrics - script
+      ansible.builtin.copy:
+        src: files/swarm-metrics.sh
+        dest: /usr/local/sbin/swarm-metrics.sh
+        mode: "0755"
+
+    - name: Swarm metrics - service + timer (every 15 s)
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.name }}"
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop:
+        - name: swarm-metrics.service
+          content: |
+            [Unit]
+            Description=Write Swarm node/service state for node_exporter
+            [Service]
+            Type=oneshot
+            ExecStart=/usr/local/sbin/swarm-metrics.sh
+        - name: swarm-metrics.timer
+          content: |
+            [Unit]
+            Description=Swarm metrics every 15 s
+            [Timer]
+            OnBootSec=30s
+            OnUnitActiveSec=15s
+            AccuracySec=1s
+            [Install]
+            WantedBy=timers.target
+
+    - name: Swarm metrics - timer enabled
+      ansible.builtin.systemd:
+        name: swarm-metrics.timer
+        state: started
+        enabled: true
+        daemon_reload: true

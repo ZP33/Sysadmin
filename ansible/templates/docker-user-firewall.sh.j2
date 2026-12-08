@@ -1,0 +1,14 @@
+#!/bin/sh
+# Managed by Ansible. Limits who can reach ports that Docker publishes.
+# Docker DNATs published ports in PREROUTING, so the packets go through the
+# FORWARD chain, not INPUT, and ufw never sees them. DOCKER-USER runs first in
+# FORWARD. --ctstate DNAT limits the rule to published (DNATed) traffic and
+# --ctorigdstport matches the port the client used, before DNAT.
+set -e
+iptables -N DOCKER-USER 2>/dev/null || true
+iptables -F DOCKER-USER
+iptables -A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+# OCPP port {{ ocpp_port }}: only HAProxy (lb) may connect
+iptables -A DOCKER-USER -p tcp -m conntrack --ctstate NEW -m conntrack --ctstate DNAT --ctorigdstport {{ ocpp_port }} -s {{ lb_ip }} -j RETURN
+iptables -A DOCKER-USER -p tcp -m conntrack --ctstate NEW -m conntrack --ctstate DNAT --ctorigdstport {{ ocpp_port }} -j DROP
+iptables -A DOCKER-USER -j RETURN

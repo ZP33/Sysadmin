@@ -1,0 +1,39 @@
+#!/bin/bash
+# Managed by Ansible. Runs on {{ backup_host }} after the daily backups.
+#  1. keep the newest {{ backup_keep }} archives per host, delete older ones
+#  2. restore test: check the checksum, unpack the newest archive into a temp
+#     dir and check that key files are there and not empty
+set -uo pipefail
+base={{ backup_dir }}
+metrics=/var/lib/prometheus/node-exporter/backup_verify.prom
+tmpm=$(mktemp)
+echo "# HELP backup_verify_ok 1 if the newest archive passed the restore check" > "$tmpm"
+echo "# TYPE backup_verify_ok gauge" >> "$tmpm"
+
+for dir in "$base"/*/; do
+  host=$(basename "$dir")
+  # 1. retention: names sort by date (host-YYYY-MM-DD.tar.gz)
+  ls -1 "$dir"/*.tar.gz 2>/dev/null | sort | head -n -{{ backup_keep }} | while read -r old; do
+    rm -f "$old" "$old.sha256"; echo "pruned $old"
+  done
+
+  # 2. restore test on the newest archive
+  newest=$(ls -1 "$dir"/*.tar.gz 2>/dev/null | sort | tail -n 1)
+  ok=0
+  if [ -n "$newest" ]; then
+    t=$(mktemp -d)
+    if ( cd "$dir" && sha256sum -c --quiet "$(basename "$newest").sha256" ) \
+       && tar --warning=no-timestamp -xzf "$newest" -C "$t" \
+       && [ -s "$t/etc/hostname" ] && [ -s "$t/etc/ssh/sshd_config.d/00-hardening.conf" ]; then
+      ok=1
+      case "$host" in
+        lb)  grep -q "backend be_ocpp" "$t/etc/haproxy/haproxy.cfg" 2>/dev/null || ok=0 ;;
+        dir) [ -s "$t/extra/ldap-data.ldif" ] || ok=0 ;;
+      esac
+    fi
+    rm -rf "$t"
+    echo "verify $host $(basename "$newest"): $([ $ok = 1 ] && echo OK || echo FAILED)"
+  fi
+  echo "backup_verify_ok{backup_of=\"$host\"} $ok" >> "$tmpm"
+done
+chmod 644 "$tmpm"; mv "$tmpm" "$metrics"

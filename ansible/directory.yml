@@ -1,0 +1,232 @@
+# Bonus: central login. OpenLDAP on "dir", SSSD on lb + node1-3.
+# Skipped if the [directory] group in inventory.ini is empty.
+#   ansible-playbook directory.yml
+
+- name: Directory server (OpenLDAP)
+  hosts: directory
+  vars:
+    ldap_admin_dn: "cn=admin,{{ ldap_base }}"
+  tasks:
+    - name: Is slapd already installed?
+      ansible.builtin.stat:
+        path: /etc/ldap/slapd.d
+      register: slapd_dir
+
+    # Only matters for the first install. On re-runs the debconf module fails
+    # on the password questions when no_log is on (seen on ansible-core 2.16),
+    # so skip it once slapd exists.
+    - name: Preseed slapd (domain, org, admin password)
+      when: not slapd_dir.stat.exists
+      ansible.builtin.debconf:
+        name: slapd
+        question: "{{ item.q }}"
+        value: "{{ item.v }}"
+        vtype: "{{ item.t }}"
+      loop:
+        - { q: slapd/domain,            v: "{{ lab_domain }}",          t: string }
+        - { q: shared/organization,     v: "{{ ldap_org }}",            t: string }
+        - { q: slapd/password1,         v: "{{ ldap_admin_password }}", t: password }
+        - { q: slapd/password2,         v: "{{ ldap_admin_password }}", t: password }
+        - { q: slapd/no_configuration,  v: "false",                     t: boolean }
+      no_log: "{{ hide_secrets | default(true) }}"
+
+    - name: Install OpenLDAP
+      ansible.builtin.apt:
+        name: [slapd, ldap-utils, openssl]
+        update_cache: true
+        cache_valid_time: 3600
+
+    # ------------------------------------------------------------ TLS
+    - name: TLS folder
+      ansible.builtin.file:
+        path: /etc/ldap/tls
+        state: directory
+        owner: root
+        group: openldap
+        mode: "0750"
+
+    - name: Private CA + server certificate (10 years, lab only)
+      ansible.builtin.shell: |
+        set -e
+        cd /etc/ldap/tls
+        openssl req -x509 -newkey rsa:3072 -nodes -days 3650 \
+          -subj "/CN=Ocean EV Lab LDAP CA" -keyout ca.key -out ca.crt
+        openssl req -newkey rsa:3072 -nodes -subj "/CN=dir.{{ lab_domain }}" \
+          -keyout server.key -out server.csr
+        printf "subjectAltName=DNS:dir.{{ lab_domain }},DNS:dir,IP:{{ private_ip }}\n" > san.ext
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+          -days 3650 -extfile san.ext -out server.crt
+        chown root:openldap server.key && chmod 640 server.key
+        chmod 600 ca.key
+      args:
+        creates: /etc/ldap/tls/server.crt
+
+    - name: Local LDAP tools talk to the local server
+      ansible.builtin.copy:
+        dest: /etc/ldap/ldap.conf
+        mode: "0644"
+        content: |
+          BASE {{ ldap_base }}
+          URI  ldap://127.0.0.1
+          TLS_CACERT /etc/ldap/tls/ca.crt
+
+    - name: Enable ldaps:// listener
+      ansible.builtin.lineinfile:
+        path: /etc/default/slapd
+        regexp: '^SLAPD_SERVICES='
+        line: 'SLAPD_SERVICES="ldap://127.0.0.1/ ldapi:/// ldaps:///"'
+      notify: Restart slapd
+
+    # ------------------------------------------------------------ schema, TLS, ACL
+    - name: Is the SSH key schema loaded?
+      ansible.builtin.shell: ldapsearch -LLL -Y EXTERNAL -H ldapi:/// -b cn=schema,cn=config cn 2>/dev/null | grep -c openssh-lpk || true
+      register: lpk
+      changed_when: false
+
+    - name: Load SSH key schema
+      ansible.builtin.shell: ldapadd -Y EXTERNAL -H ldapi:///
+      args:
+        stdin: "{{ lookup('file', 'files/openssh-lpk.ldif') }}"
+      when: lpk.stdout | int == 0
+
+    - name: TLS + ACL config
+      ansible.builtin.shell: ldapmodify -Y EXTERNAL -H ldapi:///
+      args:
+        stdin: "{{ lookup('template', 'templates/ldap-config.ldif.j2') }}"
+      changed_when: true
+
+    - name: Flush handlers (ldaps must be up before clients connect)
+      ansible.builtin.meta: flush_handlers
+
+    # ------------------------------------------------------------ entries
+    - name: Hash for the sssd bind account
+      ansible.builtin.command: slappasswd -s {{ ldap_sssd_password }}
+      register: sssd_hash_cmd
+      changed_when: false
+      no_log: "{{ hide_secrets | default(true) }}"
+
+    - name: Admin credentials for the helper scripts (root-only)
+      ansible.builtin.copy:
+        dest: /etc/ldap/lab.env
+        mode: "0600"
+        content: |
+          LDAP_BASE='{{ ldap_base }}'
+          LDAP_ADMIN_DN='{{ ldap_admin_dn }}'
+          LDAP_ADMIN_PW='{{ ldap_admin_password }}'
+      no_log: "{{ hide_secrets | default(true) }}"
+
+    - name: Add OUs, service account and users (existing entries are skipped)
+      ansible.builtin.shell: |
+        ldapadd -c -x -D '{{ ldap_admin_dn }}' -w "$PW" 2>&1 | tee /tmp/ldapadd.log
+        ! grep -E 'ldap_add: ' /tmp/ldapadd.log | grep -v 'Already exists' | grep -q .
+      args:
+        stdin: "{{ lookup('template', 'templates/ldap-entries.ldif.j2', template_vars={'sssd_hash': sssd_hash_cmd.stdout}) }}"
+      environment:
+        PW: "{{ ldap_admin_password }}"
+      register: add_entries
+      changed_when: "'adding new entry' in add_entries.stdout and 'Already exists' not in add_entries.stdout"
+
+    - name: Groups exist
+      ansible.builtin.shell: |
+        printf 'dn: cn=%s,ou=groups,%s\nobjectClass: posixGroup\ncn: %s\ngidNumber: %s\n' \
+          '{{ item.name }}' '{{ ldap_base }}' '{{ item.name }}' '{{ item.gid }}' |
+        ldapadd -x -D '{{ ldap_admin_dn }}' -w "$PW" 2>&1 || true
+      environment:
+        PW: "{{ ldap_admin_password }}"
+      loop: "{{ ldap_groups }}"
+      changed_when: false
+
+    - name: Group membership
+      ansible.builtin.shell: ldapmodify -x -D '{{ ldap_admin_dn }}' -w "$PW"
+      args:
+        stdin: "{{ lookup('template', 'templates/ldap-groups.ldif.j2') }}"
+      environment:
+        PW: "{{ ldap_admin_password }}"
+      changed_when: false
+
+    - name: User passwords (needed for sudo)
+      ansible.builtin.command: >
+        ldappasswd -x -D '{{ ldap_admin_dn }}' -w '{{ ldap_admin_password }}'
+        -s '{{ item.password }}' 'uid={{ item.uid }},ou=people,{{ ldap_base }}'
+      loop: "{{ ldap_users }}"
+      no_log: "{{ hide_secrets | default(true) }}"
+      changed_when: false
+
+    - name: Helper scripts ldap-useradd / ldap-passwd
+      ansible.builtin.copy:
+        src: "files/{{ item }}.sh"
+        dest: "/usr/local/sbin/{{ item }}"
+        mode: "0750"
+      loop: [ldap-useradd, ldap-passwd]
+
+    - name: Fetch CA certificate for the clients
+      ansible.builtin.fetch:
+        src: /etc/ldap/tls/ca.crt
+        dest: /tmp/oceanev-ldap-ca.crt
+        flat: true
+
+  handlers:
+    - name: Restart slapd
+      ansible.builtin.service:
+        name: slapd
+        state: restarted
+
+- name: Clients - SSSD on every other VM
+  hosts: "{{ (groups['directory'] | default([]) | length > 0) | ternary(groups['balancer'] + groups['swarm'], []) }}"
+  tasks:
+    - name: Install SSSD
+      ansible.builtin.apt:
+        name: [sssd-ldap, sssd-tools, libnss-sss, libpam-sss, ldap-utils]
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Trust the lab CA
+      ansible.builtin.copy:
+        src: /tmp/oceanev-ldap-ca.crt
+        dest: /usr/local/share/ca-certificates/oceanev-ldap-ca.crt
+        mode: "0644"
+      notify: Update CA
+
+    - name: sssd.conf
+      ansible.builtin.template:
+        src: templates/sssd.conf.j2
+        dest: /etc/sssd/sssd.conf
+        mode: "0600"
+      notify: Restart sssd
+
+    - name: PAM - use SSSD and create home dir on first login
+      ansible.builtin.command: pam-auth-update --enable sss mkhomedir
+      changed_when: false
+
+    - name: SSH - read public keys from the directory
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/10-sssd-keys.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible
+          AuthorizedKeysCommand /usr/bin/sss_ssh_authorizedkeys %u
+          AuthorizedKeysCommandUser nobody
+      notify: Restart ssh
+
+    - name: sudo for the admin group only
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/ldap-admins
+        mode: "0440"
+        content: |
+          # Managed by Ansible. Members of the LDAP group get full sudo (with their password).
+          %{{ ldap_admin_group }} ALL=(ALL:ALL) ALL
+        validate: visudo -cf %s
+
+    - name: SSSD running
+      ansible.builtin.service:
+        name: sssd
+        state: started
+        enabled: true
+
+  handlers:
+    - name: Update CA
+      ansible.builtin.command: update-ca-certificates
+    - name: Restart sssd
+      ansible.builtin.shell: sss_cache -E; systemctl restart sssd
+    - name: Restart ssh
+      ansible.builtin.shell: sshd -t && systemctl restart ssh

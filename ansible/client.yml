@@ -1,0 +1,70 @@
+# Test client: 20 simulated chargers connecting THROUGH lb (ws://lb/OCPP1_6/CP-xxx).
+# Runs as a systemd service in a Python venv (no Docker needed on the client host).
+#   journalctl -u ocpp-client -f                      # watch it
+#   sudo -u nobody /opt/ocpp-client/venv/bin/python /opt/ocpp-client/client.py ctl status
+# You can also run it from your laptop instead, see README.
+
+- name: OCPP test client
+  hosts: client
+  tasks:
+    - name: Python venv support
+      ansible.builtin.apt:
+        name: [python3-venv]
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Client folder
+      ansible.builtin.file:
+        path: /opt/ocpp-client
+        state: directory
+        mode: "0755"
+
+    - name: Client code
+      ansible.builtin.copy:
+        src: ../app/client.py
+        dest: /opt/ocpp-client/client.py
+        mode: "0644"
+      notify: Restart client
+
+    - name: venv with websockets
+      ansible.builtin.pip:
+        name: "websockets>=14"
+        virtualenv: /opt/ocpp-client/venv
+        virtualenv_command: python3 -m venv
+
+    - name: systemd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/ocpp-client.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=OCPP test client ({{ client_cp_count }} chargers via lb)
+          After=network-online.target
+          Wants=network-online.target
+          [Service]
+          User=nobody
+          Environment=CSMS_URL=ws://{{ lb_ip }}/OCPP1_6
+          Environment=CP_COUNT={{ client_cp_count }}
+          Environment=LOG_LEVEL=WARNING
+          Environment=CTL_PIPE=/tmp/ocpp.ctl
+          Environment=PYTHONUNBUFFERED=1
+          ExecStart=/opt/ocpp-client/venv/bin/python /opt/ocpp-client/client.py
+          Restart=always
+          RestartSec=5
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart client
+
+    - name: Client running
+      ansible.builtin.systemd:
+        name: ocpp-client
+        state: started
+        enabled: true
+        daemon_reload: true
+
+  handlers:
+    - name: Restart client
+      ansible.builtin.systemd:
+        name: ocpp-client
+        state: restarted
+        daemon_reload: true

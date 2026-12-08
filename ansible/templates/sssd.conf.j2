@@ -1,0 +1,38 @@
+# Managed by Ansible
+[sssd]
+services = nss, pam, ssh
+domains = {{ lab_domain }}
+
+[nss]
+filter_users = root
+filter_groups = root
+
+[domain/{{ lab_domain }}]
+id_provider = ldap
+auth_provider = ldap
+chpass_provider = ldap
+ldap_uri = ldaps://dir.{{ lab_domain }}
+ldap_search_base = {{ ldap_base }}
+ldap_default_bind_dn = cn=sssd,ou=services,{{ ldap_base }}
+ldap_default_authtok_type = password
+ldap_default_authtok = {{ ldap_sssd_password }}
+ldap_tls_reqcert = demand
+ldap_tls_cacert = /usr/local/share/ca-certificates/oceanev-ldap-ca.crt
+ldap_schema = rfc2307
+ldap_user_ssh_public_key = sshPublicKey
+
+# Who may log in at all. carol is in neither group, so she is refused.
+access_provider = simple
+simple_allow_groups = {{ ldap_admin_group }}, {{ ldap_ssh_group }}
+
+# Offline behaviour when dir is down (README test 6):
+# users who logged in before keep working from the local cache.
+cache_credentials = true
+offline_credentials_expiration = 0
+account_cache_expiration = 0
+# While offline, SSSD retries dir every 60 s, doubling up to this limit.
+# The default limit is 1 h, so after a long outage it could take up to an
+# hour to notice dir is back. Tested: with 120 s it is online again within 2 min.
+offline_timeout_max = 120
+# Short cache so directory changes show up within a minute.
+entry_cache_timeout = 60

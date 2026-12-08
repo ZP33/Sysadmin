@@ -1,0 +1,171 @@
+# Daily config backups. Every VM pushes a tar.gz to node3 over SSH.
+# node3 keeps the newest 7 per host and runs a restore check every day.
+# The push key can only WRITE into its own folder on node3 (rrsync -wo):
+# a hacked VM cannot read or delete other backups.
+
+- name: Backup server (node3) - account and folders
+  hosts: backup_server
+  tasks:
+    - name: Install rsync (provides rrsync)
+      ansible.builtin.apt:
+        name: [rsync, python3]
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Backup user (no password, key only)
+      ansible.builtin.user:
+        name: backup_rx
+        home: "{{ backup_dir }}"
+        create_home: false
+        shell: /bin/sh
+        password: "!"
+        system: true
+      # Ubuntu already has a system user called "backup" with home /var/backups;
+      # we use our own name so we do not change it.
+
+    - name: Backup folders
+      ansible.builtin.file:
+        path: "{{ backup_dir }}/{{ item }}"
+        state: directory
+        owner: backup_rx
+        group: backup_rx
+        mode: "0700"
+      loop: "{{ [''] + groups['all'] }}"
+
+- name: Backup clients - keys
+  hosts: all
+  tasks:
+    - name: Backup SSH key
+      ansible.builtin.command:
+        cmd: ssh-keygen -q -t ed25519 -N "" -C "backup@{{ inventory_hostname }}" -f /root/.ssh/backup_ed25519
+        creates: /root/.ssh/backup_ed25519
+      when: inventory_hostname != backup_host
+
+    - name: Read public key
+      ansible.builtin.slurp:
+        src: /root/.ssh/backup_ed25519.pub
+      register: backup_pub
+      when: inventory_hostname != backup_host
+
+- name: Backup server - authorize each client for its own folder only
+  hosts: backup_server
+  tasks:
+    - name: .ssh dir for the backup user
+      ansible.builtin.file:
+        path: "{{ backup_dir }}/.ssh"
+        state: directory
+        owner: backup_rx
+        group: backup_rx
+        mode: "0700"
+
+    - name: authorized_keys with rrsync write-only, no delete
+      ansible.builtin.copy:
+        dest: "{{ backup_dir }}/.ssh/authorized_keys"
+        owner: backup_rx
+        group: backup_rx
+        mode: "0600"
+        content: |
+          # Managed by Ansible
+          {% for h in groups['all'] if h != backup_host %}
+          command="/usr/bin/rrsync -wo -no-del {{ backup_dir }}/{{ h }}",restrict {{ hostvars[h].backup_pub.content | b64decode | trim }}
+          {% endfor %}
+
+    - name: Retention + restore check script
+      ansible.builtin.template:
+        src: templates/backup-maintain.sh.j2
+        dest: /usr/local/sbin/backup-maintain.sh
+        mode: "0755"
+
+    - name: Retention + restore check - systemd units (daily, 1 h after backups)
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.name }}"
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop:
+        - name: backup-maintain.service
+          content: |
+            [Unit]
+            Description=Prune old backups and test-restore the newest
+            [Service]
+            Type=oneshot
+            ExecStart=/usr/local/sbin/backup-maintain.sh
+        - name: backup-maintain.timer
+          content: |
+            [Unit]
+            Description=Daily backup prune + restore check
+            [Timer]
+            OnCalendar=*-*-* 03:30:00
+            Persistent=true
+            [Install]
+            WantedBy=timers.target
+
+    - name: Retention timer enabled
+      ansible.builtin.systemd:
+        name: backup-maintain.timer
+        state: started
+        enabled: true
+        daemon_reload: true
+
+- name: Backup clients - script and daily timer
+  hosts: all
+  tasks:
+    - name: Install rsync
+      ansible.builtin.apt:
+        name: rsync
+
+    - name: Backup script
+      ansible.builtin.template:
+        src: templates/config-backup.sh.j2
+        dest: /usr/local/sbin/config-backup.sh
+        mode: "0755"
+
+    - name: Backup - systemd units
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.name }}"
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop:
+        - name: config-backup.service
+          content: |
+            [Unit]
+            Description=Config backup to {{ backup_host }}
+            Wants=network-online.target
+            After=network-online.target
+            [Service]
+            Type=oneshot
+            ExecStart=/usr/local/sbin/config-backup.sh
+        - name: config-backup.timer
+          content: |
+            [Unit]
+            Description=Daily config backup
+            [Timer]
+            OnCalendar={{ backup_time }}
+            RandomizedDelaySec=10m
+            Persistent=true
+            [Install]
+            WantedBy=timers.target
+
+    - name: Backup timer enabled
+      ansible.builtin.systemd:
+        name: config-backup.timer
+        state: started
+        enabled: true
+        daemon_reload: true
+
+    - name: Run one backup now (so the first restore test has data)
+      ansible.builtin.systemd:
+        name: config-backup.service
+        state: started
+      changed_when: false
+
+- name: Run the restore check once now
+  hosts: backup_server
+  tasks:
+    - name: backup-maintain
+      ansible.builtin.command: /usr/local/sbin/backup-maintain.sh
+      register: verify
+      changed_when: false
+      failed_when: "'FAILED' in verify.stdout"
+
+    - ansible.builtin.debug:
+        var: verify.stdout_lines

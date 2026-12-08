@@ -1,0 +1,6 @@
+*.retry
+/tmp/
+# never commit private keys
+ansible/keys/*
+!ansible/keys/README.md
+!ansible/keys/*.pub

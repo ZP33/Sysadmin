@@ -1,0 +1,81 @@
+# Managed by Ansible. The three alerts the task asks for are marked [REQUIRED].
+groups:
+  - name: ocpp
+    rules:
+      # [REQUIRED] server not working - as users see it, through HAProxy
+      - alert: OcppServiceDown
+        expr: probe_success{job="ocpp_lb"} == 0
+        for: 30s
+        labels: { severity: critical }
+        annotations:
+          summary: "OCPP service is not reachable through HAProxy"
+          description: "GET /health on lb failed for 30 s. No charger can connect."
+
+      # [REQUIRED] server not working - one replica
+      - alert: OcppReplicaDown
+        expr: probe_success{job="ocpp_replica"} == 0
+        for: 30s
+        labels: { severity: warning }
+        annotations:
+          summary: "OCPP replica on {{ $labels.host }} is down"
+          description: "{{ $labels.instance }} failed /health for 30 s. HAProxy has taken it out of rotation."
+
+      - alert: OcppReplicasMissing
+        expr: max by (service) (swarm_service_replicas_running) < max by (service) (swarm_service_replicas_desired)
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "Service {{ $labels.service }} runs fewer replicas than desired"
+
+  - name: swarm
+    rules:
+      # [REQUIRED] Swarm node not Ready. Every manager reports every node, so
+      # the down node is still reported by the other two.
+      - alert: SwarmNodeNotReady
+        expr: max by (swarm_node) (swarm_node_ready) == 0
+        for: 30s
+        labels: { severity: critical }
+        annotations:
+          summary: "Swarm node {{ $labels.swarm_node }} is not Ready"
+          description: "docker node ls shows {{ $labels.swarm_node }} as not Ready for 30 s."
+
+      - alert: SwarmNoManagerAnswers
+        expr: max(swarm_manager_query_ok) == 0 or absent(swarm_manager_query_ok)
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "No Swarm manager answers 'docker node ls' (quorum lost?)"
+
+  - name: hosts
+    rules:
+      - alert: HostDown
+        expr: up{job="node"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.host }} does not answer (node_exporter down or VM off)"
+
+      # [REQUIRED] disk above 85 %
+      - alert: DiskAbove85Percent
+        expr: |
+          100 * (1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|nsfs|fuse.*"}
+                   / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|nsfs|fuse.*"}) > 85
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Disk {{ $labels.mountpoint }} on {{ $labels.host }} is {{ $value | printf \"%.0f\" }} % full"
+
+  - name: backups
+    rules:
+      - alert: BackupTooOld
+        expr: time() - backup_last_success_timestamp_seconds > 26 * 3600
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "No successful backup from {{ $labels.host }} in over 26 h"
+
+      - alert: BackupVerifyFailed
+        expr: backup_verify_ok == 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Latest backup of {{ $labels.backup_of }} failed the restore check"

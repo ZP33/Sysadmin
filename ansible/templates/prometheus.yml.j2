@@ -1,0 +1,56 @@
+# Managed by Ansible
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["127.0.0.1:9093"]
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["127.0.0.1:9090"]
+
+  # Host metrics (CPU, RAM, disk) + Swarm textfile metrics
+  - job_name: node
+    static_configs:
+      - targets: ["127.0.0.1:9100"]
+        labels: { host: {{ groups['balancer'][0] }} }
+{% for h in groups['all'] if h not in groups['balancer'] %}
+      - targets: ["{{ hostvars[h].private_ip }}:9100"]
+        labels: { host: {{ h }} }
+{% endfor %}
+
+  - job_name: haproxy
+    static_configs:
+      - targets: ["127.0.0.1:8404"]
+
+  # Each replica's /health, probed directly (not through HAProxy)
+  - job_name: ocpp_replica
+    metrics_path: /probe
+    params: { module: [http_2xx] }
+    static_configs:
+{% for h in groups['swarm'] %}
+      - targets: ["http://{{ hostvars[h].private_ip }}:{{ ocpp_port }}/health"]
+        labels: { host: {{ h }} }
+{% endfor %}
+    relabel_configs: &blackbox
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: 127.0.0.1:9115
+
+  # The service as a user sees it: through HAProxy
+  - job_name: ocpp_lb
+    metrics_path: /probe
+    params: { module: [http_2xx] }
+    static_configs:
+      - targets: ["http://127.0.0.1:80/health"]
+    relabel_configs: *blackbox

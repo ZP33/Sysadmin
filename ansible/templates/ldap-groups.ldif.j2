@@ -1,0 +1,10 @@
+# Group membership is REPLACED from ldap_users on every Ansible run.
+{% for g in ldap_groups %}
+dn: cn={{ g.name }},ou=groups,{{ ldap_base }}
+changetype: modify
+replace: memberUid
+{% for u in ldap_users if g.name in u.groups %}
+memberUid: {{ u.uid }}
+{% endfor %}
+
+{% endfor %}
